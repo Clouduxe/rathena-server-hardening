@@ -1,0 +1,150 @@
+#!/usr/sbin/nft -f
+#
+# Host firewall for an rAthena / Hercules server (nftables).
+# Explained block by block in docs/04-linux-firewall.md.
+#
+# BEFORE YOU LOAD THIS:
+#   1. Replace the example admin addresses in admin4 / admin6 with your own.
+#      If you do not, you will lock yourself out of SSH.
+#   2. Change "22" below if SSH runs on another port.
+#   3. Test the syntax:   sudo nft -c -f rathena.nft
+#   4. Keep your provider's web console open, or schedule a rollback:
+#        sudo systemd-run --on-active=5min /usr/sbin/nft delete table inet rathena
+#
+# This file only touches its own table (inet rathena). It does not flush
+# other tables. The three lines below make reloading safe: create the table
+# if missing, delete it, then define it fresh, all in one atomic step.
+
+table inet rathena
+delete table inet rathena
+
+table inet rathena {
+
+    # ---- Addresses allowed to use SSH ---------------------------------
+    # REPLACE the example addresses (203.0.113.10 and 2001:db8::/64 are
+    # documentation addresses) with your own home or office IP or range.
+    set admin4 {
+        type ipv4_addr
+        flags interval
+        elements = { 203.0.113.10 }
+    }
+
+    set admin6 {
+        type ipv6_addr
+        flags interval
+        elements = { 2001:db8::/64 }
+    }
+
+    # ---- Your other servers on a private network (multi-machine only) -
+    # REPLACE and uncomment the elements line if login, char and map run
+    # on different machines. Leave empty on a single VPS.
+    set peers4 {
+        type ipv4_addr
+        flags interval
+        # elements = { 10.0.0.0/24 }
+    }
+
+    # ---- Manual blocklist (use during an attack) ----------------------
+    # Add:  sudo nft add element inet rathena block4 { 198.51.100.7 timeout 1h }
+    set block4 {
+        type ipv4_addr
+        flags timeout
+    }
+
+    set block6 {
+        type ipv6_addr
+        flags timeout
+    }
+
+    # ---- Per-source new-connection rate limit (filled automatically) --
+    # Key: source address + destination port. Entries expire after 2
+    # minutes without new connections.
+    set game4 {
+        type ipv4_addr . inet_service
+        size 65535
+        flags dynamic
+        timeout 2m
+    }
+
+    set game6 {
+        type ipv6_addr . inet_service
+        size 65535
+        flags dynamic
+        timeout 2m
+    }
+
+    # ---- Rate limit for the optional web-server on 8888 --------------
+    # Uncomment together with the 8888 rules at the bottom.
+    # set web4 {
+    #     type ipv4_addr
+    #     size 65535
+    #     flags dynamic
+    #     timeout 2m
+    # }
+
+    # ---- Per-source open-connection cap (filled automatically) --------
+    # No timeout on purpose: connection tracking removes entries.
+    set conn4 {
+        type ipv4_addr
+        size 65535
+        flags dynamic
+    }
+
+    set conn6 {
+        type ipv6_addr
+        size 65535
+        flags dynamic
+    }
+
+    chain input {
+        type filter hook input priority 0; policy drop;
+
+        # -- Loopback: rAthena programs talk to each other and to MariaDB
+        iif "lo" accept
+
+        # -- Manual blocklist
+        ip saddr @block4 drop
+        ip6 saddr @block6 drop
+
+        # -- Connection state
+        ct state invalid drop
+        tcp flags & (fin|syn|rst|ack) != syn ct state new drop
+        ct state established,related accept
+
+        # -- ICMP (IPv4): errors needed for path MTU, limited ping
+        icmp type { destination-unreachable, time-exceeded, parameter-problem } accept
+        icmp type echo-request limit rate 5/second burst 10 packets accept
+
+        # -- ICMPv6: neighbor discovery and MLD are required for IPv6 to work
+        icmpv6 type { destination-unreachable, packet-too-big, time-exceeded, parameter-problem, nd-router-solicit, nd-router-advert, nd-neighbor-solicit, nd-neighbor-advert, mld-listener-query } accept
+        icmpv6 type echo-request limit rate 5/second burst 10 packets accept
+
+        # -- SSH: only from admin addresses. Change 22 if needed.
+        tcp dport 22 ip saddr @admin4 accept
+        tcp dport 22 ip6 saddr @admin6 accept
+
+        # -- Your own servers on the private network (multi-machine only)
+        ip saddr @peers4 tcp dport { 6900, 6121, 5121 } accept
+
+        # -- Game ports: cap open connections per source address
+        meta nfproto ipv4 tcp dport { 6900, 6121, 5121 } ct state new add @conn4 { ip saddr ct count over 60 } counter drop
+        meta nfproto ipv6 tcp dport { 6900, 6121, 5121 } ct state new add @conn6 { ip6 saddr ct count over 60 } counter drop
+
+        # -- Game ports: rate-limit new connections per source and port
+        meta nfproto ipv4 tcp dport { 6900, 6121, 5121 } ct state new update @game4 { ip saddr . tcp dport limit rate 20/minute burst 30 packets } accept
+        meta nfproto ipv6 tcp dport { 6900, 6121, 5121 } ct state new update @game6 { ip6 saddr . tcp dport limit rate 20/minute burst 30 packets } accept
+
+        # Over the rate limit: count and drop
+        tcp dport { 6900, 6121, 5121 } counter drop
+
+        # -- Web-server (8888): ONLY if your client uses it. Uncomment both
+        #    lines and the web4 set above.
+        # meta nfproto ipv4 tcp dport 8888 ct state new update @web4 { ip saddr limit rate 60/minute burst 60 packets } accept
+        # tcp dport 8888 counter drop
+
+        # -- MariaDB / MySQL (3306) is intentionally NOT opened. Never open it.
+
+        # -- Optional: log a sample of what is dropped (can be noisy)
+        # limit rate 5/minute log prefix "rathena-drop: "
+    }
+}
